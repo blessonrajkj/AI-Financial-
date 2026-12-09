@@ -1,4 +1,6 @@
 from decimal import Decimal
+from concurrent.futures import ThreadPoolExecutor
+from decimal import Decimal
 import os
 import re
 import asyncio
@@ -12,6 +14,19 @@ from app.core.config import settings
 
 logger = logging.getLogger("market_data")
 
+NON_EXCHANGE_QUOTED_TYPES = {
+    "fixed deposits",
+    "bonds",
+    "ppf",
+    "nps",
+    "post office",
+    "mutual funds",
+    "mutual fund",
+    "sips",
+    "sip",
+}
+
+
 class MarketDataService:
     def __init__(self):
         self.api_key = os.getenv("ALPHA_VANTAGE_API_KEY", "")
@@ -19,34 +34,75 @@ class MarketDataService:
             "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"
         }
 
-    def fetch_price_for_symbol(self, symbol: str) -> Dict[str, Any]:
+    def _resolve_yahoo_symbol(
+        self,
+        symbol: str,
+        exchange: str | None = None,
+        asset_type: str | None = None,
+    ) -> str | None:
+        clean_symbol = (symbol or "").strip().upper()
+        if not clean_symbol:
+            return None
+
+        clean_exchange = (exchange or "").strip().upper()
+        clean_type = (asset_type or "").strip().lower()
+
+        # Skip non-stock holdings (e.g. Mutual Funds like "UTI") unless given an explicit Yahoo suffix
+        has_suffix = any(ch in clean_symbol for ch in (".", "-", "="))
+        if clean_type in NON_EXCHANGE_QUOTED_TYPES and not has_suffix:
+            return None
+
+        if not has_suffix:
+            if clean_exchange == "NSE":
+                return f"{clean_symbol}.NS"
+            if clean_exchange == "BSE":
+                return f"{clean_symbol}.BO"
+            if clean_exchange == "CRYPTO":
+                return f"{clean_symbol}-USD"
+
+        return clean_symbol
+
+    def fetch_price_for_symbol(
+        self,
+        symbol: str,
+        exchange: str | None = None,
+        asset_type: str | None = None,
+    ) -> Dict[str, Any]:
         if not symbol:
             return {"success": False, "error": "No symbol provided"}
 
-        clean_symbol = symbol.strip().upper()
+        yahoo_symbol = self._resolve_yahoo_symbol(symbol, exchange=exchange, asset_type=asset_type)
+        if not yahoo_symbol:
+            return {"success": False, "error": "Symbol skipped for non-exchange asset type"}
+
+        clean_exchange = (exchange or "").strip().upper()
 
         try:
-            url = f"https://query1.finance.yahoo.com/v8/finance/chart/{clean_symbol}"
-            response = requests.get(url, headers=self.yahoo_headers, timeout=5)
+            url = f"https://query1.finance.yahoo.com/v8/finance/chart/{yahoo_symbol}"
+            response = requests.get(url, headers=self.yahoo_headers, timeout=2.5)
 
             if response.status_code == 200:
                 data = response.json()
                 result = data.get("chart", {}).get("result", [])
                 if result:
                     meta = result[0].get("meta", {})
+                    currency = (meta.get("currency") or "").upper()
+                    if clean_exchange in ("NSE", "BSE") and currency and currency != "INR":
+                        return {"success": False, "error": f"Unexpected currency {currency} for {clean_exchange}"}
+
                     current_price = meta.get("regularMarketPrice")
                     previous_close = meta.get("previousClose", current_price)
 
                     if current_price is not None:
                         return {
                             "success": True,
-                            "symbol": clean_symbol,
+                            "symbol": yahoo_symbol,
                             "price": float(current_price),
                             "previous_close": float(previous_close) if previous_close else float(current_price),
-                            "source": "Yahoo Finance"
+                            "source": "Yahoo Finance",
                         }
         except Exception as e:
-            logger.warning(f"Yahoo Finance fetch failed for {clean_symbol}: {e}")
+            logger.warning(f"Yahoo Finance fetch failed for {yahoo_symbol}: {e}")
 
         return {"success": False, "error": "Failed to fetch live market price"}
 
@@ -58,37 +114,56 @@ class MarketDataService:
             return False, True, datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
 
         now = datetime.now(timezone.utc)
-        needs_update = False
-        for inv in investments:
-            if inv.symbol:
-                if not inv.price_last_updated or force:
-                    needs_update = True
-                    break
-                else:
-                    last_up = inv.price_last_updated
-                    if last_up.tzinfo is None:
-                        last_up = last_up.replace(tzinfo=timezone.utc)
-                    if (now - last_up).total_seconds() > 900:  # 15 minutes threshold
-                        needs_update = True
-                        break
-
-        if not needs_update:
-            return False, True, now.strftime("%Y-%m-%d %H:%M:%S")
-
-        live_api_working = False
+        targets = []
         for inv in investments:
             if not inv.symbol:
                 continue
+            if not self._resolve_yahoo_symbol(inv.symbol, exchange=inv.exchange, asset_type=inv.asset_type):
+                continue
+            if force or not inv.price_last_updated:
+                targets.append(inv)
+                continue
+            last_up = inv.price_last_updated
+            if last_up.tzinfo is None:
+                last_up = last_up.replace(tzinfo=timezone.utc)
+            if (now - last_up).total_seconds() > 900:  # 15 minutes threshold
+                targets.append(inv)
 
-            try:
-                res = self.fetch_price_for_symbol(inv.symbol)
-                if res.get("success"):
-                    live_api_working = True
-                    inv.current_price = Decimal(str(res["price"]))
-                    inv.previous_close = Decimal(str(res["previous_close"]))
-                    inv.price_last_updated = now
-            except Exception as e:
-                logger.warning(f"Error fetching price for {inv.symbol}: {e}")
+        if not targets:
+            return False, True, now.strftime("%Y-%m-%d %H:%M:%S")
+
+        fetch_jobs = [
+            (inv.id, inv.symbol, inv.exchange, inv.asset_type)
+            for inv in targets
+        ]
+
+        results: Dict[int, Dict[str, Any]] = {}
+        with ThreadPoolExecutor(max_workers=min(5, len(fetch_jobs))) as executor:
+            futures = {
+                inv_id: executor.submit(
+                    self.fetch_price_for_symbol,
+                    sym,
+                    exch,
+                    atype,
+                )
+                for inv_id, sym, exch, atype in fetch_jobs
+            }
+            for inv_id, future in futures.items():
+                try:
+                    results[inv_id] = future.result(timeout=3.5)
+                except Exception as e:
+                    logger.warning(f"Concurrent price fetch failed for holding {inv_id}: {e}")
+                    results[inv_id] = {"success": False}
+
+        live_api_working = False
+        for inv in targets:
+            res = results.get(inv.id, {})
+            if res.get("success"):
+                live_api_working = True
+                inv.current_price = Decimal(str(res["price"]))
+                inv.previous_close = Decimal(str(res["previous_close"]))
+            # Always stamp attempted timestamp so failing tickers don't stall every page load
+            inv.price_last_updated = now
 
         try:
             db.commit()

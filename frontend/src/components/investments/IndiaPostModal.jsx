@@ -1,6 +1,6 @@
 import React, { useState, useEffect } from 'react';
 import { createPortal } from 'react-dom';
-import axios from 'axios';
+import api from '../../services/api';
 import Modal from '../ui/Modal';
 import Select from '../ui/Select';
 import { 
@@ -23,7 +23,6 @@ import {
 } from 'lucide-react';
 import { PieChart, Pie, Cell, ResponsiveContainer, BarChart, Bar, XAxis, YAxis, Tooltip, Legend } from 'recharts';
 import { motion, AnimatePresence } from 'framer-motion';
-import { API_URL } from '../../services/api';
 
 const SCHEMES = [
   { id: 'ppf', name: 'Public Provident Fund (PPF)', rate: '7.1%', lockIn: '15 Years', risk: 'Sovereign / Low', tax: 'Yes (EEE)', desc: 'Long-term tax-free savings backed by Central Gov.' },
@@ -77,18 +76,19 @@ const IndiaPostModal = ({ isOpen, onClose, onRefreshParent }) => {
 
   const fetchPostInvestments = async () => {
     setLoading(true);
+    setError('');
     try {
       const [invsRes, sumRes, insRes] = await Promise.all([
-        axios.get(`${API_URL}/india-post-investments`),
-        axios.get(`${API_URL}/india-post-investments/summary`),
-        axios.get(`${API_URL}/india-post-investments/ai-insights`)
+        api.get('/india-post-investments'),
+        api.get('/india-post-investments/summary'),
+        api.get('/india-post-investments/ai-insights')
       ]);
-      setInvestments(invsRes.data);
-      setSummary(sumRes.data);
-      setInsights(insRes.data);
+      setInvestments(invsRes.data || []);
+      setSummary(sumRes.data || { metrics: {}, portfolio_allocation: [], upcoming_maturities: [] });
+      setInsights(insRes.data || { insights: [], reminders: [] });
     } catch (err) {
       console.error(err);
-      setError('Failed to fetch India Post investments.');
+      setError(err.response?.data?.detail || 'Failed to fetch India Post investments.');
     } finally {
       setLoading(false);
     }
@@ -99,6 +99,15 @@ const IndiaPostModal = ({ isOpen, onClose, onRefreshParent }) => {
       fetchPostInvestments();
     }
   }, [isOpen]);
+
+  useEffect(() => {
+    if (!isOpen) return;
+    const handleEsc = (e) => {
+      if (e.key === 'Escape') onClose?.();
+    };
+    window.addEventListener('keydown', handleEsc);
+    return () => window.removeEventListener('keydown', handleEsc);
+  }, [isOpen, onClose]);
 
   const handleOpenInvest = (scheme) => {
     setSelectedScheme(scheme);
@@ -176,18 +185,18 @@ const IndiaPostModal = ({ isOpen, onClose, onRefreshParent }) => {
 
     try {
       if (editingId) {
-        await axios.put(`${API_URL}/india-post-investments/${editingId}`, payload);
+        await api.put(`/india-post-investments/${editingId}`, payload);
         setSuccess('Investment entry modified successfully.');
       } else {
-        await axios.post(`${API_URL}/india-post-investments`, payload);
+        await api.post('/india-post-investments', payload);
         setSuccess('India Post investment created successfully.');
       }
       setShowInvestModal(false);
       fetchPostInvestments();
-      onRefreshParent(); // Trigger refresh of main dashboard
+      onRefreshParent?.(); // Trigger refresh of main dashboard
     } catch (err) {
       console.error(err);
-      setError('Failed to save investment.');
+      setError(err.response?.data?.detail || 'Failed to save investment.');
     } finally {
       setLoading(false);
     }
@@ -198,13 +207,13 @@ const IndiaPostModal = ({ isOpen, onClose, onRefreshParent }) => {
     setError('');
     setSuccess('');
     try {
-      await axios.delete(`${API_URL}/india-post-investments/${id}`);
+      await api.delete(`/india-post-investments/${id}`);
       setSuccess('Record deleted successfully.');
       fetchPostInvestments();
-      onRefreshParent();
+      onRefreshParent?.();
     } catch (err) {
       console.error(err);
-      setError('Failed to delete investment.');
+      setError(err.response?.data?.detail || 'Failed to delete investment.');
     }
   };
 
@@ -505,7 +514,7 @@ const IndiaPostModal = ({ isOpen, onClose, onRefreshParent }) => {
             <span className="text-xl sm:text-2xl shrink-0">📮</span>
             <div className="min-w-0">
               <h2 className="text-base sm:text-xl font-black text-textPrimary truncate">India Post Investment Center</h2>
-              <p className="text-[10px] text-textSecondary mt-0.5 truncate hidden xs:block sm:block">Sovereign-backed small savings and pension schemes organizer</p>
+              <p className="text-[10px] text-textSecondary mt-0.5 truncate hidden sm:block">Sovereign-backed small savings and pension schemes organizer</p>
             </div>
           </div>
 
@@ -527,6 +536,7 @@ const IndiaPostModal = ({ isOpen, onClose, onRefreshParent }) => {
             <button 
               onClick={onClose}
               className="p-2 text-textSecondary hover:bg-hoverBg rounded-lg transition-colors min-h-[36px] min-w-[36px] flex items-center justify-center"
+              aria-label="Close modal"
             >
               <X className="w-5 h-5" />
             </button>
@@ -579,25 +589,25 @@ const IndiaPostModal = ({ isOpen, onClose, onRefreshParent }) => {
               <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-4 gap-3 sm:gap-4">
                 <div className="bg-background/40 border border-borderColor rounded-2xl p-4">
                   <span className="text-[10px] font-bold text-textSecondary uppercase tracking-wider block">Total India Post Investment</span>
-                  <h3 className="text-xl font-black text-textPrimary mt-1">₹{(metrics.total_invested || 0).toLocaleString()}</h3>
+                  <h3 className="text-xl font-black text-textPrimary mt-1">₹{(metrics.total_invested || 0).toLocaleString('en-IN')}</h3>
                   <span className="text-[9px] text-textMuted mt-1 block">Active sovereign contracts</span>
                 </div>
 
                 <div className="bg-background/40 border border-borderColor rounded-2xl p-4">
                   <span className="text-[10px] font-bold text-textSecondary uppercase tracking-wider block">Estimated Returns</span>
-                  <h3 className="text-xl font-black text-success mt-1">₹{(metrics.estimated_returns || 0).toLocaleString(undefined, {maximumFractionDigits: 1})}</h3>
+                  <h3 className="text-xl font-black text-success mt-1">₹{(metrics.estimated_returns || 0).toLocaleString('en-IN', {maximumFractionDigits: 1})}</h3>
                   <span className="text-[9px] text-success font-bold mt-1 block">Accrued interest earnings</span>
                 </div>
 
                 <div className="bg-background/40 border border-borderColor rounded-2xl p-4">
                   <span className="text-[10px] font-bold text-textSecondary uppercase tracking-wider block">Monthly Interest Equivalent</span>
-                  <h3 className="text-xl font-black text-primary mt-1">₹{(metrics.monthly_interest || 0).toLocaleString(undefined, {maximumFractionDigits: 1})}</h3>
+                  <h3 className="text-xl font-black text-primary mt-1">₹{((metrics.monthly_interest_income ?? metrics.monthly_interest) || 0).toLocaleString('en-IN', {maximumFractionDigits: 1})}</h3>
                   <span className="text-[9px] text-textMuted mt-1 block">From MIS / SCSS yields</span>
                 </div>
 
                 <div className="bg-background/40 border border-borderColor rounded-2xl p-4">
                   <span className="text-[10px] font-bold text-textSecondary uppercase tracking-wider block">Matured Schemes</span>
-                  <h3 className="text-xl font-black text-warning mt-1">₹{(metrics.total_matured || 0).toLocaleString()}</h3>
+                  <h3 className="text-xl font-black text-warning mt-1">₹{(metrics.total_matured || 0).toLocaleString('en-IN')}</h3>
                   <span className="text-[9px] text-textMuted mt-1 block">{metrics.matured_schemes_count || 0} expired contracts</span>
                 </div>
               </div>
@@ -606,32 +616,35 @@ const IndiaPostModal = ({ isOpen, onClose, onRefreshParent }) => {
               <div className="grid grid-cols-1 md:grid-cols-3 gap-6">
                 
                 {/* Allocation Pie Chart */}
-                <div className="bg-background/40 border border-borderColor rounded-3xl p-5 shadow-sm">
+                <div className="bg-background/40 border border-borderColor rounded-3xl p-5 shadow-sm flex flex-col justify-between">
                   <h4 className="text-xs font-bold text-textPrimary uppercase tracking-wider mb-3">Portfolio Allocation</h4>
                   {alloc.length > 0 ? (
-                    <div className="h-44 w-full">
-                      <ResponsiveContainer width="100%" height="100%">
-                        <PieChart>
-                          <Pie
-                            data={alloc}
-                            cx="50%"
-                            cy="50%"
-                            innerRadius={45}
-                            outerRadius={65}
-                            paddingAngle={3}
-                            dataKey="value"
-                          >
-                            {alloc.map((entry, index) => (
-                              <Cell key={`cell-${index}`} fill={COLORS[index % COLORS.length]} />
-                            ))}
-                          </Pie>
-                          <Tooltip formatter={(v) => `₹${v.toLocaleString()}`} />
-                        </PieChart>
-                      </ResponsiveContainer>
-                      <div className="grid grid-cols-2 gap-1 mt-2 text-[9px] font-semibold text-textSecondary">
+                    <div>
+                      <div className="h-44 w-full">
+                        <ResponsiveContainer width="100%" height="100%">
+                          <PieChart>
+                            <Pie
+                              data={alloc}
+                              cx="50%"
+                              cy="50%"
+                              innerRadius={45}
+                              outerRadius={65}
+                              paddingAngle={3}
+                              dataKey="value"
+                              isAnimationActive={false}
+                            >
+                              {alloc.map((entry, index) => (
+                                <Cell key={`cell-${index}`} fill={COLORS[index % COLORS.length]} />
+                              ))}
+                            </Pie>
+                            <Tooltip formatter={(v) => `₹${v.toLocaleString('en-IN')}`} />
+                          </PieChart>
+                        </ResponsiveContainer>
+                      </div>
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5 mt-2 text-[10px] font-semibold text-textSecondary">
                         {alloc.map((item, idx) => (
-                          <div key={item.name} className="flex items-center space-x-1">
-                            <div className="w-2 h-2 rounded-full flex-shrink-0" style={{ backgroundColor: COLORS[idx % COLORS.length] }}></div>
+                          <div key={item.name} className="flex items-center space-x-1.5 min-w-0">
+                            <div className="w-2.5 h-2.5 rounded-full flex-shrink-0" style={{ backgroundColor: COLORS[idx % COLORS.length] }}></div>
                             <span className="truncate">{item.name}</span>
                           </div>
                         ))}
@@ -650,11 +663,11 @@ const IndiaPostModal = ({ isOpen, onClose, onRefreshParent }) => {
                   {investments.length > 0 ? (
                     <div className="h-48 w-full">
                       <ResponsiveContainer width="100%" height="100%">
-                        <BarChart data={investments}>
+                        <BarChart data={investments} margin={{ top: 8, right: 12, left: 0, bottom: 0 }}>
                           <XAxis dataKey="scheme_name" tick={false} />
-                          <YAxis />
-                          <Tooltip formatter={(v) => `₹${v.toLocaleString()}`} />
-                          <Bar dataKey="amount" fill="#3B82F6" name="Invested Amount" radius={[4, 4, 0, 0]} />
+                          <YAxis fontSize={11} tickFormatter={(v) => v >= 1000 ? `₹${(v / 1000).toFixed(0)}k` : `₹${v}`} />
+                          <Tooltip formatter={(v) => `₹${v.toLocaleString('en-IN')}`} />
+                          <Bar dataKey="amount" fill="#3B82F6" name="Invested Amount" radius={[4, 4, 0, 0]} isAnimationActive={false} />
                         </BarChart>
                       </ResponsiveContainer>
                     </div>
@@ -742,7 +755,7 @@ const IndiaPostModal = ({ isOpen, onClose, onRefreshParent }) => {
               {/* Grid cards */}
               <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-6">
                 {SCHEMES.filter(s => s.name.toLowerCase().includes(searchQuery.toLowerCase())).map((scheme) => (
-                  <div key={scheme.id} className="bg-background/40 border border-borderColor hover:border-borderColor/80 rounded-3xl p-5 shadow-sm flex flex-col justify-between h-[280px] transition-all">
+                  <div key={scheme.id} className="bg-background/40 border border-borderColor hover:border-borderColor/80 rounded-3xl p-5 shadow-sm flex flex-col justify-between min-h-[260px] transition-all">
                     <div>
                       <div className="flex justify-between items-start">
                         <span className="text-2xl">📮</span>
@@ -828,8 +841,8 @@ const IndiaPostModal = ({ isOpen, onClose, onRefreshParent }) => {
 
               {/* Table Ledger list */}
               {filteredInvestments.length > 0 ? (
-                <div className="bg-background/40 border border-borderColor rounded-2xl overflow-hidden shadow-sm">
-                  <table className="w-full text-left text-xs border-collapse">
+                <div className="bg-background/40 border border-borderColor rounded-2xl overflow-x-auto shadow-sm">
+                  <table className="w-full min-w-[760px] text-left text-xs border-collapse">
                     <thead>
                       <tr className="border-b border-borderColor bg-background/30 text-textSecondary font-bold">
                         <th className="py-2.5 px-4 w-10"></th>

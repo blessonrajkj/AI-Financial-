@@ -216,3 +216,88 @@ def test_duplicate_holding_prevention_api(client):
     assert sell_res.status_code == 200
     assert sell_res.json()["holding"]["quantity"] == 12.0
     assert sell_res.json()["realized_gain"] > 0
+
+
+def test_market_data_exchange_and_mutual_fund_guard(db):
+    """
+    Regression test:
+    - Mutual Funds without explicit exchange suffixes (e.g. 'UTI') must NOT match US tickers.
+    - NSE stocks resolve to '<SYMBOL>.NS' and reject non-INR quotes.
+    - Failed price fetches still stamp price_last_updated so /investments doesn't stall repeatedly.
+    """
+    import unittest.mock as mock
+    from app.services.market_data import market_data_service
+
+    # Mutual Fund bare symbol should be skipped cleanly without network calls
+    with mock.patch("requests.get") as mock_get:
+        res_mf = market_data_service.fetch_price_for_symbol("UTI", exchange="NSE", asset_type="Mutual Funds")
+        assert res_mf["success"] is False
+        mock_get.assert_not_called()
+
+    # NSE stock should resolve to .NS and reject USD currency
+    usd_resp = mock.Mock()
+    usd_resp.status_code = 200
+    usd_resp.json.return_value = {
+        "chart": {"result": [{"meta": {"regularMarketPrice": 21.39, "previousClose": 20.12, "currency": "USD"}}]}
+    }
+    with mock.patch("requests.get", return_value=usd_resp) as mock_get:
+        res_nse_usd = market_data_service.fetch_price_for_symbol("ITC", exchange="NSE", asset_type="Stocks")
+        assert res_nse_usd["success"] is False
+        called_url = mock_get.call_args[0][0]
+        assert called_url.endswith("/ITC.NS")
+
+    # Failed fetch stamps price_last_updated so update_prices_for_user has a cooldown
+    inv = Investment(
+        user_id=996,
+        asset_name="NonExistent NSE",
+        asset_type="Stocks",
+        symbol="BADSYM",
+        exchange="NSE",
+        quantity=Decimal("5.0"),
+        purchase_price=Decimal("100.0"),
+        current_price=Decimal("100.0"),
+    )
+    db.add(inv)
+    db.commit()
+    db.refresh(inv)
+    assert inv.price_last_updated is None
+
+    err_resp = mock.Mock()
+    err_resp.status_code = 404
+    with mock.patch("requests.get", return_value=err_resp):
+        market_data_service.update_prices_for_user(db, 996)
+
+    db.refresh(inv)
+    assert inv.price_last_updated is not None
+
+
+def test_allocation_returns_percent_and_rupee_amount(client):
+    client.post(
+        "/api/v1/auth/register",
+        json={"email": "alloc_amt@example.com", "password": "TestPassword@123", "full_name": "Alloc User"}
+    )
+    login_res = client.post(
+        "/api/v1/auth/login",
+        data={"username": "alloc_amt@example.com", "password": "TestPassword@123"}
+    )
+    headers = {"Authorization": f"Bearer {login_res.json()['access_token']}"}
+
+    client.post(
+        "/api/v1/investments",
+        headers=headers,
+        json={
+            "asset_name": "Gold Sovereign Fund",
+            "asset_type": "Gold",
+            "quantity": 10.0,
+            "purchase_price": 500.0,
+            "current_price": 600.0,
+        }
+    )
+
+    res = client.get("/api/v1/investments", headers=headers)
+    assert res.status_code == 200
+    alloc = res.json()["allocation"]
+    assert len(alloc) == 1
+    assert alloc[0]["name"] == "Gold"
+    assert alloc[0]["value"] == 100.0
+    assert alloc[0]["amount"] == 6000.0

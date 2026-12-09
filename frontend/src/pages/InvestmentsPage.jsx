@@ -46,7 +46,7 @@ import {
 import IndiaPostModal from '../components/investments/IndiaPostModal';
 import Modal from '../components/ui/Modal';
 import Select from '../components/ui/Select';
-import api, { API_URL } from '../services/api';
+import api from '../services/api';
 
 const ASSET_TYPES = [
   "Stocks",
@@ -71,6 +71,7 @@ const InvestmentsPage = () => {
   const [data, setData] = useState({ summary: {}, allocation: [], items: [] });
   const [activity, setActivity] = useState([]);
   const [loading, setLoading] = useState(true);
+  const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState('');
   const [success, setSuccess] = useState('');
   
@@ -114,11 +115,12 @@ const InvestmentsPage = () => {
   const fetchInvestments = async () => {
     try {
       setLoading(true);
+      setError('');
       const [invRes, actRes] = await Promise.all([
         api.get('/investments'),
         api.get('/investments/activity').catch(() => ({ data: [] }))
       ]);
-      setData(invRes.data);
+      setData(invRes.data || { summary: {}, allocation: [], items: [] });
       setActivity(actRes.data || []);
     } catch (err) {
       console.error(err);
@@ -213,40 +215,140 @@ const InvestmentsPage = () => {
     return points;
   }, [currentAssetValue, cagr, projectionYears, monthlyContribution]);
 
-  // Performance Historical Chart Points
+  // Performance Historical Chart Points (responds cleanly to perfTimeframe & real lot history)
   const performanceTimeline = useMemo(() => {
     if (!items || items.length === 0) return [];
 
-    const sortedByDate = [...items].sort((a, b) => {
-      const da = a.purchase_date ? new Date(a.purchase_date) : new Date(0);
-      const db = b.purchase_date ? new Date(b.purchase_date) : new Date(0);
-      return da - db;
+    const now = new Date();
+    const daysMap = { '1M': 30, '3M': 90, '6M': 180, '1Y': 365 };
+    const cutoffDate = daysMap[perfTimeframe]
+      ? new Date(now.getTime() - daysMap[perfTimeframe] * 86400000)
+      : null;
+
+    const itemById = new Map(items.map(i => [i.id, i]));
+    const rawEvents = [];
+
+    if (activity && activity.length > 0) {
+      const sortedActs = [...activity]
+        .filter(a => a.transaction_type === 'BUY' || a.transaction_type === 'SELL')
+        .sort((a, b) => new Date(a.transaction_date || 0) - new Date(b.transaction_date || 0));
+
+      const heldUnits = {};
+      const heldCost = {};
+
+      for (const act of sortedActs) {
+        const id = act.investment_id;
+        const units = Number(act.units || 0);
+        const amt = Number(act.total_amount || 0);
+
+        if (act.transaction_type === 'BUY') {
+          heldUnits[id] = (heldUnits[id] || 0) + units;
+          heldCost[id] = (heldCost[id] || 0) + amt;
+        } else if (act.transaction_type === 'SELL') {
+          const prevUnits = heldUnits[id] || 0;
+          const prevCost = heldCost[id] || 0;
+          if (prevUnits > 0) {
+            const sellRatio = Math.min(units / prevUnits, 1);
+            heldUnits[id] = Math.max(0, prevUnits - units);
+            heldCost[id] = Math.max(0, prevCost * (1 - sellRatio));
+          }
+        }
+
+        let totalInvested = 0;
+        let totalCurrent = 0;
+        for (const [hid, u] of Object.entries(heldUnits)) {
+          totalInvested += heldCost[hid] || 0;
+          const invObj = itemById.get(Number(hid));
+          const livePrice = invObj ? Number(invObj.current_price ?? invObj.purchase_price ?? 0) : 0;
+          totalCurrent += u * livePrice;
+        }
+
+        const dt = act.transaction_date ? new Date(act.transaction_date) : now;
+        rawEvents.push({
+          timestamp: dt,
+          date: dt.toLocaleDateString('en-IN', { day: '2-digit', month: 'short', year: '2-digit' }),
+          portfolioValue: Math.round(totalCurrent),
+          invested: Math.round(totalInvested),
+        });
+      }
+    } else {
+      const sortedByDate = [...items].sort((a, b) => {
+        const da = a.purchase_date ? new Date(a.purchase_date) : new Date(0);
+        const db = b.purchase_date ? new Date(b.purchase_date) : new Date(0);
+        return da - db;
+      });
+      let runningInvested = 0;
+      let runningCurrent = 0;
+      sortedByDate.forEach((item, index) => {
+        runningInvested += item.purchase_value || 0;
+        runningCurrent += item.current_value || 0;
+        const dt = item.purchase_date ? new Date(item.purchase_date) : now;
+        rawEvents.push({
+          timestamp: dt,
+          date: item.purchase_date
+            ? dt.toLocaleDateString('en-IN', { day: '2-digit', month: 'short', year: '2-digit' })
+            : `T${index + 1}`,
+          portfolioValue: Math.round(runningCurrent),
+          invested: Math.round(runningInvested),
+        });
+      });
+    }
+
+    if (rawEvents.length === 0) return [];
+
+    let visible = rawEvents;
+    if (cutoffDate) {
+      const priorEvents = rawEvents.filter(pt => pt.timestamp < cutoffDate);
+      const inRangeEvents = rawEvents.filter(pt => pt.timestamp >= cutoffDate);
+      if (priorEvents.length > 0) {
+        const baseline = priorEvents[priorEvents.length - 1];
+        visible = [
+          {
+            ...baseline,
+            date: cutoffDate.toLocaleDateString('en-IN', { day: '2-digit', month: 'short', year: '2-digit' }),
+          },
+          ...inRangeEvents,
+        ];
+      } else {
+        visible = inRangeEvents;
+      }
+    }
+
+    if (visible.length === 0) {
+      visible = [rawEvents[rawEvents.length - 1]];
+    }
+
+    // Ensure at least two points so Recharts AreaChart always draws a curve
+    if (visible.length === 1) {
+      const only = visible[0];
+      visible = [
+        { date: 'Start', portfolioValue: only.invested, invested: only.invested },
+        { date: 'Now', portfolioValue: Math.round(summary.total_current_value || only.portfolioValue), invested: Math.round(summary.total_investment || only.invested) },
+      ];
+    }
+
+    return visible;
+  }, [items, activity, perfTimeframe, summary.total_current_value, summary.total_investment]);
+
+  // Asset Allocation display values (% vs INR ₹)
+  const allocationChartData = useMemo(() => {
+    if (!allocation || allocation.length === 0) return [];
+    const amountByType = {};
+    items.forEach(item => {
+      amountByType[item.asset_type] = (amountByType[item.asset_type] || 0) + (item.current_value || 0);
     });
-
-    let runningInvested = 0;
-    let runningCurrent = 0;
-
-    const points = sortedByDate.map((item, index) => {
-      runningInvested += item.purchase_value || 0;
-      runningCurrent += item.current_value || 0;
-      const dateStr = item.purchase_date 
-        ? new Date(item.purchase_date).toLocaleDateString('en-IN', { month: 'short', year: '2-digit' })
-        : `T${index + 1}`;
-      
-      const gain = runningCurrent - runningInvested;
-      const pct = runningInvested > 0 ? (gain / runningInvested) * 100 : 0;
-
-      return {
-        date: dateStr,
-        portfolioValue: Math.round(runningCurrent),
-        invested: Math.round(runningInvested),
-        gainLoss: Math.round(gain),
-        returnPct: parseFloat(pct.toFixed(2))
-      };
-    });
-
-    return points;
-  }, [items]);
+    if ((summary.total_india_post_value || 0) > 0) {
+      amountByType['Post Office'] = summary.total_india_post_value;
+    }
+    return allocation.map(entry => ({
+      name: entry.name,
+      percent: entry.value,
+      amount: entry.amount ?? Math.round(amountByType[entry.name] || 0),
+      value: allocationDisplayMode === 'percent'
+        ? entry.value
+        : Math.round(entry.amount ?? (amountByType[entry.name] || 0)),
+    }));
+  }, [allocation, items, summary.total_india_post_value, allocationDisplayMode]);
 
   // Sector Allocation computed from holdings symbols/names
   const sectorAllocation = useMemo(() => {
@@ -399,7 +501,7 @@ const InvestmentsPage = () => {
     if (!sellHolding) return;
     setError('');
     setSuccess('');
-    setLoading(true);
+    setSubmitting(true);
 
     try {
       const res = await api.post(`/investments/${sellHolding.id}/sell`, {
@@ -409,7 +511,7 @@ const InvestmentsPage = () => {
         notes: sellNotes || undefined
       });
       const gain = res.data.realized_gain;
-      const gainStr = gain >= 0 ? `+₹${gain.toLocaleString()} realized gain` : `-₹${Math.abs(gain).toLocaleString()} realized loss`;
+      const gainStr = gain >= 0 ? `+₹${gain.toLocaleString('en-IN')} realized gain` : `-₹${Math.abs(gain).toLocaleString('en-IN')} realized loss`;
       setSuccess(`Sell lot executed successfully! (${gainStr})`);
       setShowSellModal(false);
       fetchInvestments();
@@ -417,7 +519,7 @@ const InvestmentsPage = () => {
       console.error(err);
       setError(err.response?.data?.detail || 'Failed to execute sell lot order.');
     } finally {
-      setLoading(false);
+      setSubmitting(false);
     }
   };
 
@@ -425,7 +527,7 @@ const InvestmentsPage = () => {
     e.preventDefault();
     setError('');
     setSuccess('');
-    setLoading(true);
+    setSubmitting(true);
 
     const payload = {
       asset_name: assetName,
@@ -455,7 +557,7 @@ const InvestmentsPage = () => {
       console.error(err);
       setError(err.response?.data?.detail || 'Failed to save investment.');
     } finally {
-      setLoading(false);
+      setSubmitting(false);
     }
   };
 
@@ -477,12 +579,21 @@ const InvestmentsPage = () => {
     <div className="space-y-6 max-w-7xl mx-auto pb-12 px-2 sm:px-4">
       {/* Notifications */}
       {error && (
-        <div className="p-4 bg-danger/10 border border-danger/30 rounded-2xl text-danger text-xs font-bold flex items-center justify-between shadow-xs">
-          <div className="flex items-center gap-2">
+        <div className="p-4 bg-danger/10 border border-danger/30 rounded-2xl text-danger text-xs font-bold flex items-center justify-between gap-3 shadow-xs">
+          <div className="flex items-center gap-2 min-w-0">
             <AlertCircle className="w-4 h-4 shrink-0" />
-            <span>{error}</span>
+            <span className="truncate">{error}</span>
           </div>
-          <button onClick={() => setError('')} className="p-1 hover:bg-danger/20 rounded-lg">×</button>
+          <div className="flex items-center gap-2 shrink-0">
+            <button
+              type="button"
+              onClick={fetchInvestments}
+              className="px-2.5 py-1 bg-danger/15 hover:bg-danger/25 rounded-lg text-[11px] font-extrabold transition-colors"
+            >
+              Retry
+            </button>
+            <button type="button" onClick={() => setError('')} className="p-1 hover:bg-danger/20 rounded-lg" aria-label="Dismiss error">×</button>
+          </div>
         </div>
       )}
 
@@ -510,7 +621,18 @@ const InvestmentsPage = () => {
           </p>
         </div>
 
-        <div className="flex flex-wrap items-center gap-2.5">
+        <div className="flex flex-wrap sm:flex-nowrap items-center gap-2.5 shrink-0">
+          <button
+            type="button"
+            onClick={fetchInvestments}
+            disabled={loading}
+            className="p-2.5 bg-hoverBg hover:bg-borderColor text-textSecondary hover:text-textPrimary rounded-2xl border border-borderColor transition-all flex items-center justify-center shadow-xs min-h-[44px] min-w-[44px]"
+            title="Refresh Portfolio & Live Prices"
+            aria-label="Refresh portfolio"
+          >
+            <RefreshCw className={`w-4 h-4 ${loading ? 'animate-spin text-primary' : ''}`} />
+          </button>
+
           <button
             onClick={() => setShowIndiaPostModal(true)}
             className="px-4 py-2.5 bg-hoverBg hover:bg-borderColor text-textPrimary font-bold text-xs rounded-2xl border border-borderColor transition-all flex items-center gap-2 shadow-xs min-h-[44px]"
@@ -530,17 +652,17 @@ const InvestmentsPage = () => {
       </div>
 
       {/* 2. Primary Portfolio Metrics Grid */}
-      <div className="grid grid-cols-2 lg:grid-cols-4 gap-3 sm:gap-4">
+      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3 sm:gap-4">
         <div className="p-4 sm:p-5 bg-cardBg border border-borderColor rounded-3xl shadow-xs">
           <div className="flex items-center justify-between text-textMuted mb-2">
             <span className="text-[10px] sm:text-xs font-bold uppercase tracking-wider">Portfolio Value</span>
             <Coins className="w-4 h-4 text-primary" />
           </div>
           <div className="text-lg sm:text-2xl font-black text-textPrimary font-numeric">
-            ₹{(summary.total_current_value || 0).toLocaleString()}
+            ₹{(summary.total_current_value || 0).toLocaleString('en-IN')}
           </div>
           <div className="text-[10px] sm:text-xs text-textSecondary font-medium mt-1">
-            Invested: <span className="font-bold text-textPrimary">₹{(summary.total_investment || 0).toLocaleString()}</span>
+            Invested: <span className="font-bold text-textPrimary">₹{(summary.total_investment || 0).toLocaleString('en-IN')}</span>
           </div>
         </div>
 
@@ -554,7 +676,7 @@ const InvestmentsPage = () => {
             )}
           </div>
           <div className={`text-lg sm:text-2xl font-black font-numeric ${(summary.total_profit_loss || 0) >= 0 ? 'text-success' : 'text-danger'}`}>
-            {(summary.total_profit_loss || 0) >= 0 ? '+' : ''}₹{(summary.total_profit_loss || 0).toLocaleString()}
+            {(summary.total_profit_loss || 0) >= 0 ? '+' : '-'}₹{Math.abs(summary.total_profit_loss || 0).toLocaleString('en-IN')}
           </div>
           <div className="text-[10px] sm:text-xs font-bold mt-1">
             <span className={(summary.total_profit_loss_percentage || 0) >= 0 ? 'text-success' : 'text-danger'}>
@@ -569,20 +691,20 @@ const InvestmentsPage = () => {
             <Landmark className="w-4 h-4 text-warning" />
           </div>
           <div className="text-lg sm:text-2xl font-black text-textPrimary font-numeric">
-            ₹{(summary.total_india_post_value || 0).toLocaleString()}
+            ₹{(summary.total_india_post_value || 0).toLocaleString('en-IN')}
           </div>
           <div className="text-[10px] sm:text-xs text-textSecondary font-medium mt-1">
             Post Office PPF / NSC / MIS
           </div>
         </div>
 
-        <div className="p-4 sm:p-5 bg-cardBg border border-borderColor rounded-3xl shadow-xs col-span-2 lg:col-span-1">
+        <div className="p-4 sm:p-5 bg-cardBg border border-borderColor rounded-3xl shadow-xs">
           <div className="flex items-center justify-between text-textMuted mb-2">
             <span className="text-[10px] sm:text-xs font-bold uppercase tracking-wider">Grand Total Wealth</span>
             <Award className="w-4 h-4 text-primary" />
           </div>
           <div className="text-lg sm:text-2xl font-black text-primary font-numeric">
-            ₹{(summary.grand_total_wealth || 0).toLocaleString()}
+            ₹{(summary.grand_total_wealth || 0).toLocaleString('en-IN')}
           </div>
           <div className="text-[10px] sm:text-xs text-textSecondary font-medium mt-1">
             Aggregated Net Worth Engine
@@ -620,7 +742,7 @@ const InvestmentsPage = () => {
           <div className="h-64 w-full">
             {performanceTimeline.length > 0 ? (
               <ResponsiveContainer width="100%" height="100%">
-                <AreaChart data={performanceTimeline} margin={{ top: 10, right: 10, left: -10, bottom: 0 }}>
+                <AreaChart data={performanceTimeline} margin={{ top: 10, right: 24, left: 0, bottom: 0 }}>
                   <defs>
                     <linearGradient id="colorValue" x1="0" y1="0" x2="0" y2="1">
                       <stop offset="5%" stopColor="#6366F1" stopOpacity={0.4}/>
@@ -659,25 +781,25 @@ const InvestmentsPage = () => {
             </button>
           </div>
 
-          <div className="h-56 w-full flex items-center justify-center">
-            {allocation && allocation.length > 0 ? (
+          <div className="h-60 w-full flex items-center justify-center">
+            {allocationChartData && allocationChartData.length > 0 ? (
               <ResponsiveContainer width="100%" height="100%">
                 <PieChart>
                   <Pie
-                    data={allocation}
+                    data={allocationChartData}
                     cx="50%"
-                    cy="50%"
-                    innerRadius={55}
-                    outerRadius={80}
+                    cy="46%"
+                    innerRadius={52}
+                    outerRadius={76}
                     paddingAngle={4}
                     dataKey="value"
                   >
-                    {allocation.map((entry, index) => (
+                    {allocationChartData.map((entry, index) => (
                       <Cell key={`cell-${index}`} fill={COLORS[index % COLORS.length]} stroke="var(--card-bg)" strokeWidth={2} />
                     ))}
                   </Pie>
                   <Tooltip 
-                    formatter={(val) => allocationDisplayMode === 'percent' ? [`${val}%`, 'Allocation'] : [`₹${val.toLocaleString()}`, 'Value']}
+                    formatter={(val) => allocationDisplayMode === 'percent' ? [`${val}%`, 'Allocation'] : [`₹${Number(val).toLocaleString('en-IN')}`, 'Value']}
                     contentStyle={{ backgroundColor: 'var(--card-bg)', borderColor: 'var(--border-color)', borderRadius: '16px', fontSize: '12px' }}
                   />
                   <Legend 
@@ -749,8 +871,8 @@ const InvestmentsPage = () => {
 
         {items && items.length > 0 ? (
           <>
-            {/* DESKTOP TABLE VIEW (>= 640px) */}
-            <div className="hidden sm:block overflow-x-auto">
+            {/* DESKTOP TABLE VIEW (>= 1024px) */}
+            <div className="hidden lg:block overflow-x-auto">
               <table className="w-full text-left text-xs border-collapse">
                 <thead>
                   <tr className="border-b border-borderColor text-textMuted font-extrabold uppercase text-[10px] tracking-wider">
@@ -775,7 +897,7 @@ const InvestmentsPage = () => {
                         </div>
                       </td>
                       <td className="py-3.5 px-3">
-                        <span className="px-2 py-0.5 rounded-md text-[10px] font-bold bg-background border border-borderColor text-textSecondary">
+                        <span className="px-2 py-0.5 rounded-md text-[10px] font-bold bg-background border border-borderColor text-textSecondary whitespace-nowrap inline-block">
                           {inv.asset_type}
                         </span>
                       </td>
@@ -795,7 +917,7 @@ const InvestmentsPage = () => {
                         ₹{inv.current_value.toLocaleString()}
                       </td>
                       <td className={`py-3.5 px-3 text-right font-extrabold font-numeric ${inv.profit_loss >= 0 ? 'text-success' : 'text-danger'}`}>
-                        <div>{inv.profit_loss >= 0 ? '+' : ''}₹{inv.profit_loss.toLocaleString()}</div>
+                        <div>{inv.profit_loss >= 0 ? '+' : '-'}₹{Math.abs(inv.profit_loss).toLocaleString('en-IN')}</div>
                         <div className="text-[10px]">({inv.profit_loss_percentage}%)</div>
                       </td>
                       <td className="py-3.5 px-3 text-center">
@@ -843,8 +965,8 @@ const InvestmentsPage = () => {
               </table>
             </div>
 
-            {/* MOBILE CARD VIEW (< 640px) */}
-            <div className="sm:hidden space-y-3">
+            {/* MOBILE & TABLET CARD VIEW (< 1024px) */}
+            <div className="lg:hidden grid grid-cols-1 sm:grid-cols-2 gap-3">
               {items.map((inv) => (
                 <div key={inv.id} className="p-4 bg-background border border-borderColor rounded-2xl space-y-3">
                   <div className="flex justify-between items-start">
@@ -873,7 +995,7 @@ const InvestmentsPage = () => {
                     <div>
                       <span className="text-[10px] text-textMuted uppercase font-bold block">Unrealized P&L</span>
                       <span className={`font-extrabold font-numeric ${inv.profit_loss >= 0 ? 'text-success' : 'text-danger'}`}>
-                        {inv.profit_loss >= 0 ? '+' : ''}₹{inv.profit_loss.toLocaleString()} ({inv.profit_loss_percentage}%)
+                        {inv.profit_loss >= 0 ? '+' : '-'}₹{Math.abs(inv.profit_loss).toLocaleString('en-IN')} ({inv.profit_loss_percentage}%)
                       </span>
                     </div>
 
@@ -883,10 +1005,10 @@ const InvestmentsPage = () => {
                     </div>
                   </div>
 
-                  <div className="grid grid-cols-4 gap-1.5 pt-2 border-t border-borderColor/50">
+                  <div className="grid grid-cols-5 gap-1.5 pt-2 border-t border-borderColor/50">
                     <button
                       onClick={() => setDetailHolding(inv)}
-                      className="py-2 bg-hoverBg border border-borderColor text-textPrimary font-bold text-xs rounded-xl flex items-center justify-center gap-1 min-h-[44px]"
+                      className="py-2 bg-hoverBg border border-borderColor text-textPrimary font-bold text-[11px] rounded-xl flex items-center justify-center gap-1 min-h-[44px]"
                       title="View Position Details"
                     >
                       <Eye className="w-3.5 h-3.5" />
@@ -894,7 +1016,7 @@ const InvestmentsPage = () => {
                     </button>
                     <button
                       onClick={() => handleOpenAddForExisting(inv)}
-                      className="py-2 bg-success/10 border border-success/20 text-success font-bold text-xs rounded-xl flex items-center justify-center gap-1 min-h-[44px]"
+                      className="py-2 bg-success/10 border border-success/20 text-success font-bold text-[11px] rounded-xl flex items-center justify-center gap-1 min-h-[44px]"
                       title="Buy Lot"
                     >
                       <Plus className="w-3.5 h-3.5" />
@@ -902,16 +1024,25 @@ const InvestmentsPage = () => {
                     </button>
                     <button
                       onClick={() => handleOpenSell(inv)}
-                      className="py-2 bg-warning/10 border border-warning/20 text-warning font-bold text-xs rounded-xl flex items-center justify-center gap-1 min-h-[44px]"
+                      className="py-2 bg-warning/10 border border-warning/20 text-warning font-bold text-[11px] rounded-xl flex items-center justify-center gap-1 min-h-[44px]"
                       title="Sell Lot"
                     >
                       <ArrowDownLeft className="w-3.5 h-3.5" />
                       <span>Sell</span>
                     </button>
                     <button
+                      onClick={() => handleOpenEdit(inv)}
+                      className="py-2 bg-primary/10 border border-primary/20 text-primary font-bold text-[11px] rounded-xl flex items-center justify-center min-h-[44px]"
+                      title="Edit Holding"
+                      aria-label={`Edit ${inv.asset_name}`}
+                    >
+                      <Edit2 className="w-3.5 h-3.5" />
+                    </button>
+                    <button
                       onClick={() => handleDelete(inv.id)}
-                      className="py-2 bg-danger/10 border border-danger/20 text-danger font-bold text-xs rounded-xl flex items-center justify-center min-h-[44px]"
+                      className="py-2 bg-danger/10 border border-danger/20 text-danger font-bold text-[11px] rounded-xl flex items-center justify-center min-h-[44px]"
                       title="Delete Holding"
+                      aria-label={`Delete ${inv.asset_name}`}
                     >
                       <Trash2 className="w-3.5 h-3.5" />
                     </button>
@@ -937,7 +1068,7 @@ const InvestmentsPage = () => {
             <p className="text-xs text-textSecondary font-medium">Recent transactions, buys, sells, and dividend payouts</p>
           </div>
 
-          <div className="flex items-center gap-1.5 p-1 bg-background border border-borderColor rounded-2xl self-start sm:self-auto">
+          <div className="flex items-center gap-1.5 p-1 bg-background border border-borderColor rounded-2xl self-start sm:self-auto overflow-x-auto max-w-full">
             {['All', 'BUY', 'SELL', 'DIVIDEND'].map(type => (
               <button
                 key={type}
@@ -1100,7 +1231,7 @@ const InvestmentsPage = () => {
 
           <div className="h-64 lg:col-span-2">
             <ResponsiveContainer width="100%" height="100%">
-              <AreaChart data={projectionData} margin={{ top: 10, right: 10, left: -10, bottom: 0 }}>
+              <AreaChart data={projectionData} margin={{ top: 10, right: 20, left: 0, bottom: 0 }}>
                 <defs>
                   <linearGradient id="colorBal" x1="0" y1="0" x2="0" y2="1">
                     <stop offset="5%" stopColor="#6366F1" stopOpacity={0.4}/>
@@ -1170,12 +1301,12 @@ const InvestmentsPage = () => {
             {/* Transaction History Section */}
             <div className="space-y-3">
               <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
-                <div className="flex items-center gap-2">
+                <div className="flex flex-wrap items-center gap-2">
                   <History className="w-4 h-4 text-primary" />
                   <h4 className="text-sm font-extrabold text-textPrimary">Purchase & Transaction History</h4>
                 </div>
 
-                <div className="flex items-center gap-2">
+                <div className="flex flex-wrap items-center gap-2">
                   <div className="flex items-center gap-1 bg-background border border-borderColor rounded-xl p-1 text-[11px]">
                     {['ALL', 'BUY', 'SELL', 'DIVIDEND'].map(f => (
                       <button
@@ -1300,6 +1431,7 @@ const InvestmentsPage = () => {
               <input 
                 type="number" 
                 step="any"
+                min="0.0001"
                 required
                 max={sellHolding.quantity}
                 placeholder={`Max ${sellHolding.quantity}`}
@@ -1314,6 +1446,7 @@ const InvestmentsPage = () => {
               <input 
                 type="number" 
                 step="any"
+                min="0.0001"
                 required
                 placeholder={sellHolding.current_price || sellHolding.purchase_price}
                 value={sellPrice}
@@ -1366,9 +1499,10 @@ const InvestmentsPage = () => {
               </button>
               <button 
                 type="submit"
-                className="w-2/3 min-h-[48px] bg-warning hover:bg-warning/90 text-white font-bold rounded-xl shadow-md text-sm flex items-center justify-center"
+                disabled={submitting}
+                className="w-2/3 min-h-[48px] bg-warning hover:bg-warning/90 disabled:opacity-60 text-white font-bold rounded-xl shadow-md text-sm flex items-center justify-center"
               >
-                Confirm Sale
+                {submitting ? 'Executing...' : 'Confirm Sale'}
               </button>
             </div>
           </form>
@@ -1472,6 +1606,7 @@ const InvestmentsPage = () => {
               <input 
                 type="number" 
                 step="any"
+                min="0.0001"
                 required
                 placeholder="10"
                 value={quantity}
@@ -1485,6 +1620,7 @@ const InvestmentsPage = () => {
               <input 
                 type="number" 
                 step="any"
+                min="0.0001"
                 required
                 placeholder="1200"
                 value={purchasePrice}
@@ -1515,9 +1651,10 @@ const InvestmentsPage = () => {
             </button>
             <button 
               type="submit"
-              className="w-2/3 min-h-[48px] bg-primary hover:bg-primaryHover text-white font-bold rounded-xl shadow-md transition-all text-sm flex items-center justify-center"
+              disabled={submitting}
+              className="w-2/3 min-h-[48px] bg-primary hover:bg-primaryHover disabled:opacity-60 text-white font-bold rounded-xl shadow-md transition-all text-sm flex items-center justify-center"
             >
-              {editingId ? 'Update Asset' : matchedHolding ? 'Confirm Lot Purchase' : 'Save Asset Position'}
+              {submitting ? 'Saving...' : editingId ? 'Update Asset' : matchedHolding ? 'Confirm Lot Purchase' : 'Save Asset Position'}
             </button>
           </div>
         </form>

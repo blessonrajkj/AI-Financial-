@@ -198,17 +198,26 @@ def get_investments(
     total_india_post_val = sum(float(ip.amount) for ip in active_ip)
     
     grand_total = total_current_val + total_india_post_val
-    allocation = {}
+    allocation_pct = {}
+    allocation_amt = {}
     for inv in investments:
         c_val = float(inv.quantity) * float(inv.current_price)
         pct = (c_val / grand_total * 100.0) if grand_total > 0 else 0.0
-        allocation[inv.asset_type] = allocation.get(inv.asset_type, 0.0) + pct
+        allocation_pct[inv.asset_type] = allocation_pct.get(inv.asset_type, 0.0) + pct
+        allocation_amt[inv.asset_type] = allocation_amt.get(inv.asset_type, 0.0) + c_val
         
-    allocation_list = [{"name": k, "value": round(v, 1)} for k, v in allocation.items()]
+    allocation_list = [
+        {"name": k, "value": round(v, 1), "amount": round(allocation_amt.get(k, 0.0), 2)}
+        for k, v in allocation_pct.items()
+    ]
     
     if total_india_post_val > 0 and grand_total > 0:
         post_office_pct = (total_india_post_val / grand_total) * 100.0
-        allocation_list.append({"name": "Post Office", "value": round(post_office_pct, 1)})
+        allocation_list.append({
+            "name": "Post Office",
+            "value": round(post_office_pct, 1),
+            "amount": round(total_india_post_val, 2),
+        })
 
     return {
         "summary": {
